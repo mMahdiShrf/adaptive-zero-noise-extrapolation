@@ -8,7 +8,9 @@ import matplotlib.pyplot as plt
 from typing import Dict
 from qiskit.quantum_info import SparsePauliOp
 from qiskit_aer.primitives import Estimator 
-
+from typing import Dict
+import math
+import numpy as np
 
 # Build a Bell circuit
 def build_circuit(n) :
@@ -30,15 +32,14 @@ def run_circuit_plain(qc):
 
 def run_circuit_with_backend(qc,backend):
     sampler = Sampler_Bck(backend)
-    my_tqc = transpile(qc,backend=my_backend)
+    my_tqc = transpile(qc,backend=backend,optimization_level=0)
     counts = sampler.run([my_tqc], shots=2048).result()[0].join_data().get_counts()
     return counts
     # fig_hist = plot_histogram(counts, title="GHZ state counts")
     # fig_circ = qc.draw(output="mpl")
     # return fig_hist,fig_circ,counts
 
-from typing import Dict
-import math
+
 
 def expectation(counts: Dict[str, int], n: int) -> float:
     total = sum(counts.values())
@@ -56,7 +57,73 @@ def expectation(counts: Dict[str, int], n: int) -> float:
 
     return num / total
 
+def _ops_list(circ):
+    return [(ins.operation, ins.qubits, ins.clbits) for ins in circ.data]
 
+_NONUNITARY = {"measure","reset","barrier","delay","initialize","kraus"}
+
+
+def fold_global(circ: QuantumCircuit, s: float) -> QuantumCircuit:
+    if s < 1: raise ValueError("scale s must be >= 1")
+    if abs(s - 1.0) < 1e-12: return circ.copy()
+
+    # 1) split circuit into unitary prefix U and tail (measure/reset/etc.)
+    data = _ops_list(circ)
+    cut = next((i for i,(op,_,_) in enumerate(data) if op.name in _NONUNITARY), len(data))
+    U_ops, tail = data[:cut], data[cut:]
+
+    U = QuantumCircuit(*circ.qregs, *circ.cregs); U.global_phase = circ.global_phase
+    for op, q, c in U_ops: U.append(op, q, c)
+
+    F = QuantumCircuit(*circ.qregs, *circ.cregs, name=f"{circ.name}_fold{s}")
+    F.global_phase = circ.global_phase
+    F.compose(U, inplace=True); F.barrier()
+
+    # 2) exact global folds for odd-integer part: s = 1 + 2k
+    k = int((s - 1)//2)
+    for _ in range(k):
+        F.compose(U.inverse(), inplace=True); F.barrier()
+        F.compose(U, inplace=True);          F.barrier()
+
+    # 3) fractional leftover via suffix fold (optional)
+    rem = s - (1 + 2*k)
+    if rem > 1e-12 and U.data:
+        L = len(U.data)
+        m = max(1, min(L, round(rem * L / 2)))
+        V = QuantumCircuit(*circ.qregs, *circ.cregs)
+        for ins in list(U.data)[-m:]:
+            if hasattr(ins, "operation"):
+                V.append(ins.operation, ins.qubits, ins.clbits)
+            else:
+                V.append(ins[0], ins[1], ins[2])
+        F.compose(V.inverse(), inplace=True); F.barrier()
+        F.compose(V, inplace=True);           F.barrier()
+
+    for op, q, c in tail: F.append(op, q, c)
+    return F
+
+
+def run_zne_expectations(qc, n_qubits, s_values, folder,backend):
+    """runner: a function like lambda circ: run_circuit_plain(circ) or
+       lambda circ: run_circuit_with_backend(circ, backend)"""
+    Es = []
+    for s in s_values:
+        fqc = folder(qc, s)
+        counts = run_circuit_with_backend(fqc,backend=backend)
+        Es.append(expectation(counts, n_qubits))
+
+    s = np.asarray(s_values, dtype=float)
+    y = np.asarray(Es, dtype=float)
+    w = []
+    for i, si in enumerate(s):
+        li = 1.0
+        for j, sj in enumerate(s):
+            if j != i:
+                li *= (0.0 - sj) / (si - sj)
+        w.append(li)
+    w = np.array(w)
+    E0 = float(np.dot(w, y))
+    return E0, w
 
 
 if __name__ == "__main__" :
@@ -70,31 +137,39 @@ if __name__ == "__main__" :
 
     noisy_exps = {}
     plain_exps = {}
+    mitigated_exps = {}
 
     for n_q in range(2,15,2):
         my_qc = build_circuit(n_q)
+        s_values = [1, 3,5]
         # noise model
         my_backend = FakeMumbaiV2()
         counts_noisy = run_circuit_with_backend(qc=my_qc,backend=my_backend)
         counts_plain = run_circuit_plain(qc=my_qc)
+        E0, _ = run_zne_expectations(my_qc, n_q, s_values, folder=lambda c, s: fold_global(c, s),backend=my_backend)
 
         noisy_exps[n_q] = expectation(counts_noisy, n_q)
         plain_exps[n_q] = expectation(counts_plain, n_q)
+        mitigated_exps[n_q] = E0
         
 
     xs1 = sorted(noisy_exps.keys())
     ys1 = [noisy_exps[k] for k in xs1]
     xs2 = sorted(plain_exps.keys())
     ys2 = [plain_exps[k] for k in xs2]
+    xs3 = sorted(mitigated_exps.keys())
+    ys3 = [mitigated_exps[k] for k in xs3]
 
     plt.figure()
     plt.plot(xs1, ys1, marker='o', linestyle='-', label="Noisy")   # markers at each point
     plt.plot(xs2, ys2, marker='s', linestyle='--', label="Plain")  # different marker style
+    plt.plot(xs3, ys3, marker='+', linestyle='-', label="mitigated")  # different marker style
     plt.xlabel('n_q (qubits in Z block)')
     plt.ylabel(r'$\langle Z^{\otimes n_q}\rangle$')
-    plt.title('All-Z correlator vs. system size')
+    plt.title('Expected Value vs. system size')
     plt.grid(True, which='both', alpha=0.3)
     plt.legend()
     plt.tight_layout()
     plt.show()
+
         
