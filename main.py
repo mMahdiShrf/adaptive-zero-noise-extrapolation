@@ -11,6 +11,17 @@ from qiskit_aer.primitives import Estimator
 from typing import Dict
 import math
 import numpy as np
+from qiskit.circuit import QuantumCircuit, CircuitInstruction
+import random
+from typing import Iterable, Tuple, Optional
+
+
+
+_NONUNITARY = {"measure","reset","barrier","delay","initialize","kraus"}
+
+_TWOQ_NAMES = {
+    "cx","cz","ecr","swap","iswap","rxx","ryy","rzz","cp","crx","cry","crz","xx","yy","zz"
+}
 
 # Build a Bell circuit
 def build_circuit(n) :
@@ -30,10 +41,21 @@ def run_circuit_plain(qc):
     # return fig_hist,fig_circ,counts
 
 
-def run_circuit_with_backend(qc,backend):
+def run_circuit_with_backend(qc, backend):
+    # Determine system size: number of qubits in the quantum circuit
+    n_qubits = len(qc.qubits)
+
+    # Dynamically adjust the number of shots based on the number of qubits
+    base_shots = 2048
+    shot_scaling_factor = 2  # Increase by a factor of 2 for each 5 qubits
+
+    # Scale shots based on qubit count
+    shots = base_shots * (shot_scaling_factor ** (n_qubits // 5))  # Increase shots exponentially by system size
+
+    # Run the circuit with the dynamically adjusted shot count
     sampler = Sampler_Bck(backend)
-    my_tqc = transpile(qc,backend=backend,optimization_level=0)
-    counts = sampler.run([my_tqc], shots=2048).result()[0].join_data().get_counts()
+    my_tqc = transpile(qc, backend=backend, optimization_level=0)
+    counts = sampler.run([my_tqc], shots=shots).result()[0].join_data().get_counts()
     return counts
     # fig_hist = plot_histogram(counts, title="GHZ state counts")
     # fig_circ = qc.draw(output="mpl")
@@ -57,157 +79,199 @@ def expectation(counts: Dict[str, int], n: int) -> float:
 
     return num / total
 
-def _split_unitary_tail(circ: QuantumCircuit):
-    data = _ops_list(circ)
-    cut = next((i for i,(op,_,_) in enumerate(data) if op.name in _NONUNITARY), len(data))
+
+
+# assume _NONUNITARY is a set/list of op names like {"measure", "reset", "barrier", "delay", ...}
+
+def _split_unitary_tail(circ: QuantumCircuit) :
+    """
+    Split the circuit's instruction list into a maximal unitary prefix and the remaining tail.
+    Returns (unitary_prefix, tail), both as lists of CircuitInstruction.
+    """
+    data = circ.data  # list[CircuitInstruction]
+    cut = next((i for i, inst in enumerate(data) if inst.operation.name in _NONUNITARY), len(data))
     return data[:cut], data[cut:]
 
-def _new_like(circ: QuantumCircuit, name=None):
-    qc = QuantumCircuit(*circ.qregs, *circ.cregs, name=name or circ.name)
-    qc.global_phase = circ.global_phase
-    return qc
-
-_TWOQ_NAMES = {
-    "cx","cz","ecr","swap","iswap","rxx","ryy","rzz","cp","crx","cry","crz","xx","yy","zz"
-}
-def _is_two_qubit_like(op):
-    name = getattr(op, "name", "").lower()
-    try:
-        return getattr(op, "num_qubits", 1) >= 2 or name in _TWOQ_NAMES
-    except Exception:
-        return name in _TWOQ_NAMES
-
-def _ops_list(circ):
-    return [(ins.operation, ins.qubits, ins.clbits) for ins in circ.data]
-
-_NONUNITARY = {"measure","reset","barrier","delay","initialize","kraus"}
-
-
-
-def fold_local_multinomial(
-    circ: QuantumCircuit,
-    s: float,
-    seed: int | None = None,
-    twoq_bias: float = 2.0,
-) -> QuantumCircuit:
+def fold_random(circ: QuantumCircuit, s: float, seed: int | None = None) -> QuantumCircuit:
+    """
+    Global folding for the integer part; *random local folding* for the fractional remainder.
+    Uses probabilistic rounding so that E[s_eff] = s exactly, matching standard “random local
+    folding” in the ZNE unitary-folding literature.
+    """
     if s < 1:
         raise ValueError("scale s must be >= 1")
     if abs(s - 1.0) < 1e-12:
-        return circ.copy()
+        F = circ.copy()
+        F.metadata = dict(getattr(circ, "metadata", {}) or {})
+        F.metadata["s_eff"] = 1.0
+        return F
 
-    U_ops, tail = _split_unitary_tail(circ)
-    N = len(U_ops)
-    F = _new_like(circ, name=f"{circ.name}_multi{s}")
+    rng = random.Random(seed)
 
-    rng = np.random.default_rng(seed)
-    # total expected fold-pairs over the circuit
-    total_pairs = int(round(((s - 1) / 2.0) * N))
-    if N > 0 and total_pairs > 0:
-        w = np.array([twoq_bias if _is_two_qubit_like(op) else 1.0 for (op,_,_) in U_ops], dtype=float)
-        w = w / w.sum()
-        pair_counts = rng.multinomial(total_pairs, w)
-    else:
-        pair_counts = np.zeros(N, dtype=int)
+    # --- split and build U (same as your version) ---
+    U_ops, tail = _split_unitary_tail(circ=circ)  # lists of CircuitInstruction
+    L = len(U_ops)
 
-    for i, (op, q, c) in enumerate(U_ops):
-        F.append(op, q, c)
-        for _ in range(pair_counts[i]):
-            F.append(op.inverse(), q, c); F.barrier()
-            F.append(op,           q, c); F.barrier()
+    U = QuantumCircuit(*circ.qregs, *circ.cregs)
+    U.global_phase = circ.global_phase
+    for inst in U_ops:
+        U.append(inst.operation, inst.qubits, inst.clbits)
 
-    for op, q, c in tail:
-        F.append(op, q, c)
+    F = QuantumCircuit(*circ.qregs, *circ.cregs, name=f"{circ.name}_fold{s}")
+    F.global_phase = circ.global_phase
 
+    # --- integer (global) part ---
+    k   = int((s - 1) // 2)
+    rem = s - (1 + 2 * k)  # in [0, 2)
+
+    # --- fractional (random local) part with probabilistic rounding ---
+    fold_counts = [0] * L
+    if rem > 1e-12 and L > 0:
+        target_pairs = rem * L / 2.0              # real value
+        m0 = int(math.floor(target_pairs + 1e-12))# floor
+        p  = max(0.0, min(1.0, target_pairs - m0))# fractional part in [0,1)
+        m  = m0 + (1 if rng.random() < p else 0)  # randomize m so E[m]=target_pairs
+        m  = min(m, L)                             # guard
+        if m > 0:
+            idxs = rng.sample(range(L), k=m)       # distinct chosen gates
+            for idx in idxs:
+                fold_counts[idx] += 1
+
+    # --- lay down U with inline local folds ---
+    for i, inst in enumerate(U_ops):
+        F.append(inst.operation, inst.qubits, inst.clbits)
+        for _ in range(fold_counts[i]):
+            F.barrier()
+            F.append(inst.operation.inverse(), inst.qubits, inst.clbits)
+            F.barrier()
+            F.append(inst.operation, inst.qubits, inst.clbits)
+    F.barrier()
+
+    # --- exact global folds ---
+    for _ in range(k):
+        F.compose(U.inverse(), inplace=True); F.barrier()
+        F.compose(U,           inplace=True); F.barrier()
+
+    # --- tail untouched ---
+    for inst in tail:
+        F.append(inst.operation, inst.qubits, inst.clbits)
+
+    # realized scale for this *particular draw* (random m)
+    s_eff = (1.0 + 2.0 * k + (2.0 * sum(fold_counts) / max(L, 1))) if L > 0 else (1.0 + 2.0 * k)
+    F.metadata = dict(getattr(circ, "metadata", {}) or {})
+    F.metadata["s_eff"] = float(s_eff)
     return F
 
 
 def fold_global(circ: QuantumCircuit, s: float) -> QuantumCircuit:
-    if s < 1: raise ValueError("scale s must be >= 1")
-    if abs(s - 1.0) < 1e-12: return circ.copy()
+    """
+    Global folding for the integer part (s = 1 + 2k) and
+    deterministic local folding for the fractional remainder.
+    No randomness. Ensures s_eff <= s (monotone w.r.t. s).
+    """
+    if s < 1:
+        raise ValueError("scale s must be >= 1")
+    if abs(s - 1.0) < 1e-12:
+        F = circ.copy()
+        F.metadata = dict(getattr(circ, "metadata", {}) or {})
+        F.metadata["s_eff"] = 1.0
+        return F
 
-    # 1) split circuit into unitary prefix U and tail (measure/reset/etc.)
-    data = _ops_list(circ)
-    cut = next((i for i,(op,_,_) in enumerate(data) if op.name in _NONUNITARY), len(data))
-    U_ops, tail = data[:cut], data[cut:]
+    # split into unitary prefix and tail (as CircuitInstruction lists)
+    U_ops, tail = _split_unitary_tail(circ=circ)
+    L = len(U_ops)
 
-    U = QuantumCircuit(*circ.qregs, *circ.cregs); U.global_phase = circ.global_phase
-    for op, q, c in U_ops: U.append(op, q, c)
+    # build U (for global folds)
+    U = QuantumCircuit(*circ.qregs, *circ.cregs)
+    U.global_phase = circ.global_phase
+    for inst in U_ops:
+        U.append(inst.operation, inst.qubits, inst.clbits)
 
     F = QuantumCircuit(*circ.qregs, *circ.cregs, name=f"{circ.name}_fold{s}")
     F.global_phase = circ.global_phase
-    F.compose(U, inplace=True); F.barrier()
 
-    # 2) exact global folds for odd-integer part: s = 1 + 2k
-    k = int((s - 1)//2)
+    # integer part: global folds
+    k = int((s - 1) // 2)
+    rem = s - (1 + 2 * k)  # in [0,2)
+
+    # fractional remainder: deterministic local folds
+    m = 0
+    fold_counts = [0] * L
+    if rem > 1e-12 and L > 0:
+        target_pairs = rem * L / 2.0
+        m = int(math.floor(target_pairs + 1e-12))
+        if m > 0:
+            # Evenly spread m indices across [0, L-1]
+            # idx_t = round((t+1)*L/(m+1)) - 1  for t=0..m-1
+            idxs = [max(0, min(L - 1, int(round((t + 1) * L / (m + 1)) - 1))) for t in range(m)]
+            for idx in idxs:
+                fold_counts[idx] += 1
+
+    # Base U with inline local folds (use CircuitInstruction directly)
+    for i, inst in enumerate(U_ops):
+        F.append(inst.operation, inst.qubits, inst.clbits)
+        for _ in range(fold_counts[i]):
+            F.barrier()
+            F.append(inst.operation.inverse(), inst.qubits, inst.clbits)
+            F.barrier()
+            F.append(inst.operation, inst.qubits, inst.clbits)
+    F.barrier()
+
+    # exact global folds for k
     for _ in range(k):
         F.compose(U.inverse(), inplace=True); F.barrier()
-        F.compose(U, inplace=True);          F.barrier()
+        F.compose(U,           inplace=True); F.barrier()
 
-    # 3) fractional leftover via suffix fold (optional)
-    rem = s - (1 + 2*k)
-    if rem > 1e-12 and U.data:
-        L = len(U.data)
-        m = max(1, min(L, round(rem * L / 2)))
-        V = QuantumCircuit(*circ.qregs, *circ.cregs)
-        for ins in list(U.data)[-m:]:
-            if hasattr(ins, "operation"):
-                V.append(ins.operation, ins.qubits, ins.clbits)
-            else:
-                V.append(ins[0], ins[1], ins[2])
-        F.compose(V.inverse(), inplace=True); F.barrier()
-        F.compose(V, inplace=True);           F.barrier()
+    # tail (as-is)
+    for inst in tail:
+        F.append(inst.operation, inst.qubits, inst.clbits)
 
-    for op, q, c in tail: F.append(op, q, c)
+    # realized scale
+    s_eff = (1.0 + 2.0 * k + (2.0 * sum(fold_counts) / max(L, 1))) if L > 0 else (1.0 + 2.0 * k)
+    F.metadata = dict(getattr(circ, "metadata", {}) or {})
+    F.metadata["s_eff"] = float(s_eff)
     return F
 
-def run_zne_expectations_random(qc, n_qubits, s_values, folder, backend, n_reps=7, seed0=42):
-    rng = np.random.default_rng(seed0)
-    Es_mean = []
+# --- main routine: stable ZNE aligned with folding (uses s_eff) ------------
+
+
+import numpy as np
+
+def zne_poly_extrapolate(qc, n_qubits, s_values, folder, backend, degree=1, seeds=1, seed_base=0):
+    # Collect (s_eff, E, shots)
+    s_eff_list, E_list, shots_list = [], [], []
     for s in s_values:
-        Es = []
-        for _ in range(n_reps):
-            seed = int(rng.integers(0, 2**32 - 1))
-            fqc = folder(qc, s, seed=seed)
+        for r in range(seeds):
+            fqc = folder(qc, s) if seeds == 1 else folder(qc, s, seed=seed_base + r)
             counts = run_circuit_with_backend(fqc, backend=backend)
-            Es.append(expectation(counts, n_qubits))
-        Es_mean.append(float(np.mean(Es)))
+            shots = max(1, int(sum(counts.values())))
+            E = expectation(counts, n_qubits)
+            s_eff = float(getattr(fqc, "metadata", {}).get("s_eff", s))
+            s_eff_list.append(s_eff); E_list.append(E); shots_list.append(shots)
 
-    s_arr = np.asarray(s_values, dtype=float)
-    y = np.asarray(Es_mean, dtype=float)
-    # Richardson/Lagrange weights
-    w = []
-    for i, si in enumerate(s_arr):
-        li = 1.0
-        for j, sj in enumerate(s_arr):
-            if j != i:
-                li *= (0.0 - sj) / (si - sj)
-        w.append(li)
-    w = np.array(w)
-    E0 = float(np.dot(w, y))
-    return E0, w, dict(zip(s_values, Es_mean))
+    # Group identical s_eff (within rounding) and shot-weight the mean
+    by = {}
+    for s_eff, E, shots in zip(s_eff_list, E_list, shots_list):
+        key = round(s_eff, 12)
+        by.setdefault(key, {"s": s_eff, "E": [], "shots": []})
+        by[key]["E"].append(E); by[key]["shots"].append(shots)
 
+    items   = sorted(by.items())
+    s_u     = np.array([v["s"] for _, v in items], float)
+    y_u     = np.array([np.average(v["E"], weights=v["shots"]) for _, v in items], float)
+    shots_u = np.array([sum(v["shots"]) for _, v in items], float)
 
-def run_zne_expectations(qc, n_qubits, s_values, folder,backend):
-    """runner: a function like lambda circ: run_circuit_plain(circ) or
-       lambda circ: run_circuit_with_backend(circ, backend)"""
-    Es = []
-    for s in s_values:
-        fqc = folder(qc, s)
-        counts = run_circuit_with_backend(fqc,backend=backend)
-        Es.append(expectation(counts, n_qubits))
+    # Shot-noise weights for parity-type estimators: Var ~ (1 - y^2)/shots
+    var     = np.maximum(1e-12, (1.0 - np.clip(y_u, -1, 1)**2) / np.maximum(1.0, shots_u))
+    inv_var = 1.0 / var
 
-    s = np.asarray(s_values, dtype=float)
-    y = np.asarray(Es, dtype=float)
-    w = []
-    for i, si in enumerate(s):
-        li = 1.0
-        for j, sj in enumerate(s):
-            if j != i:
-                li *= (0.0 - sj) / (si - sj)
-        w.append(li)
-    w = np.array(w)
-    E0 = float(np.dot(w, y))
-    return E0, w
+    # Fit y(s) ≈ a0 + a1 s + a2 s^2 (degree=1 or 2); return y(0)=a0
+    deg = int(max(1, min(degree, len(s_u) - 1)))
+    coeffs = np.polynomial.polynomial.Polynomial.fit(s_u, y_u, deg, w=inv_var).convert().coef
+    E0 = float(np.clip(coeffs[0], -1.0, 1.0))  # physical clip for Pauli expectation
+
+    info = {"s_eff": s_u.tolist(), "y": y_u.tolist(), "shots": shots_u.tolist(), "deg": deg}
+    return E0, info
 
 
 if __name__ == "__main__" :
@@ -224,9 +288,7 @@ if __name__ == "__main__" :
     mitigated_global_exps = {}
     mitigated_multi_exps ={}
     n_q_max = 17
-    n_reps   = 7                  # 5–10 good; increase if variance is high
-    twoq_bias = 2.0  
-    multi_folder = lambda c, s, seed=None: fold_local_multinomial(c, s, seed=seed, twoq_bias=twoq_bias)
+
     
 
     for n_q in range(2,n_q_max,2):
@@ -236,16 +298,25 @@ if __name__ == "__main__" :
         my_backend = FakeMumbaiV2()
         counts_noisy = run_circuit_with_backend(qc=my_qc,backend=my_backend)
         counts_plain = run_circuit_plain(qc=my_qc)
-        E0, _ = run_zne_expectations(my_qc, n_q, s_values, folder=lambda c, s: fold_global(c, s),backend=my_backend)
-        E0_multi, _, _ = run_zne_expectations_random(
-        my_qc, n_q, s_values, folder=multi_folder, backend=my_backend, n_reps=n_reps, seed0=123
+        E0_g, info_g = zne_poly_extrapolate(
+            my_qc, n_q, s_values=[1.0, 1.5, 2.0, 2.5],
+            folder=fold_global, backend=my_backend, degree=1
+        )
+
+
+        E0_r, info_r = zne_poly_extrapolate(
+        my_qc, n_q, s_values=[1.0, 1.5, 2.0, 2.5],
+        folder=lambda c, s, seed=None: fold_random(c, s, seed=seed),
+        backend=my_backend, degree=1, seeds=1, seed_base=123
     )
+
+
 
 
         noisy_exps[n_q] = expectation(counts_noisy, n_q)
         plain_exps[n_q] = expectation(counts_plain, n_q)
-        mitigated_global_exps[n_q] = E0
-        mitigated_multi_exps[n_q] = E0_multi
+        mitigated_global_exps[n_q] = E0_g
+        mitigated_multi_exps[n_q] = E0_r
         
 
     xs1 = sorted(noisy_exps.keys())
